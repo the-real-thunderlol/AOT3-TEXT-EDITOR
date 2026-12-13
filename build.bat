@@ -1,0 +1,1 @@
+python -m PyInstaller --noconfirm --windowed --contents-directory=lib --icon="%~dp0ico\app.ico" --name=AoT3-Subtitle-Editor --distpath=exe_output --workpath=exe_output/build --specpath=exe_output/build editor.py

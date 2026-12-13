@@ -97,20 +97,15 @@ def record_size(data):
 
 
 def parse_table(data):
-    """(record size, [(fixed record bytes with offsets zeroed, [strings])])"""
-    count = struct.unpack_from("<I", data, 0)[0]
+    """(record size, [(fixed record bytes, [strings])]). build_table rewrites the offset fields, the rest is kept as is"""
+    count, block_size = struct.unpack_from("<II", data, 0)
     size = record_size(data)
-    records = []
-    for i in range(count):
-        start = 16 + size * i
-        raw = bytearray(data[start:start + size])
-        strings = []
-        for field in OFFSET_FIELDS[size]:
-            at = start + field + struct.unpack_from("<I", raw, field)[0]
-            strings.append(data[at:data.index(b"\0", at)].decode("utf-8"))
-            struct.pack_into("<I", raw, field, 0)
-        records.append((bytes(raw), strings))
-    return size, records
+    per_record = len(OFFSET_FIELDS[size])
+    end = 16 + size * count
+    # the string block holds exactly one string per offset field, in record order (test_format checks every table)
+    texts = data[end:end + block_size].decode("utf-8").split("\0")
+    return size, [(data[start:start + size], texts[i * per_record:(i + 1) * per_record])
+                  for i, start in enumerate(range(16, end, size))]
 
 
 def build_table(size, records):
@@ -127,28 +122,39 @@ def build_table(size, records):
     return struct.pack("<IIQ", len(records), len(block), 0) + b"".join(rows) + block
 
 
-def list_tables(archive_path):
+def decode_tables(entries):
+    """{entry index: (record size, records)} of every string table among read_arc's entries"""
+    decoded = {}
+    for index, (_, _, raw) in enumerate(entries):
+        data = decrypt(raw)
+        if record_size(data):
+            decoded[index] = parse_table(data)
+    return decoded
+
+
+def describe_tables(archive, decoded):
     """
-    [(index, language, name, count of non-empty lines)] of every string table in the archive.
+    [(index, language, name, count of non-empty lines)] of the decoded tables of the archive (its file name, e.g. data1.arc).
     Names come from the directory tables (24 byte records: folder + file name, keyed by the first record id of the table they name).
     Tables past the nine language blocks are shared and listed under "common".
     """
-    archive = Path(archive_path).name.removesuffix(".bak")
-    tables = [(index, decrypt(raw)) for index, (_, _, raw) in enumerate(read_arc(archive_path))]
-    tables = [(index, data) for index, data in tables if record_size(data)]
-
     names = {}
-    for _, data in tables:
-        if record_size(data) == 24:
-            for fixed, (_, file) in parse_table(data)[1]:
+    for size, records in decoded.values():
+        if size == 24:
+            for fixed, (_, file) in records:
                 names[struct.unpack_from("<I", fixed, 0)[0]] = Path(file).stem.removesuffix("String")
 
-    per_language = TABLES_PER_LANGUAGE.get(archive, len(tables))
+    per_language = TABLES_PER_LANGUAGE.get(archive, len(decoded))
     result = []
-    for index, data in tables:
+    for index, (size, records) in decoded.items():
         block = index // per_language
         language = LANGUAGES[block] if block < len(LANGUAGES) else "common"
-        first_id = struct.unpack_from("<I", data, 16)[0]
-        non_empty = sum(1 for _, strings in parse_table(data)[1] for text in strings if text)
+        first_id = struct.unpack_from("<I", records[0][0], 0)[0]
+        non_empty = sum(1 for _, strings in records for text in strings if text)
         result.append((index, language, names.get(first_id, f"table_{index}"), non_empty))
     return result
+
+
+def list_tables(archive_path):
+    """describe_tables of an archive on disk"""
+    return describe_tables(Path(archive_path).name.removesuffix(".bak"), decode_tables(read_arc(archive_path)))

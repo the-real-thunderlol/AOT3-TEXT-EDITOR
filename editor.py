@@ -27,14 +27,16 @@ import shutil
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 import aot3_text
 
-SETTINGS = Path(__file__).with_name("settings.json")
+SETTINGS = Path(sys.executable).with_name("settings.json")   # next to the exe
+if not SETTINGS.exists():
+    SETTINGS = Path(__file__).with_name("settings.json")      # or in lib/, next to the script
 ARCHIVES = ["data1.arc", "data4.arc"]   # dialogue, subtitles, names; interface text
 BACKUP_FOLDER = "asset/archive_backup"
 LANGUAGES = aot3_text.LANGUAGES + ["common"]
@@ -52,11 +54,11 @@ class Game:
                 self.backup(archive).parent.mkdir(exist_ok=True)
                 shutil.move(stray, self.backup(archive))
         self.entries = {archive: aot3_text.read_arc(self.path(archive)) for archive in ARCHIVES}
-        self.tables = {archive: aot3_text.list_tables(self.path(archive)) for archive in ARCHIVES}
+        # every string table decoded once, on all cores. Searching and showing never decrypt again
+        decoded = {archive: aot3_text.decode_tables(self.entries[archive]) for archive in ARCHIVES}
+        self.decoded = {(archive, index): table for archive, tables in decoded.items() for index, table in tables.items()}
+        self.tables = {archive: aot3_text.describe_tables(archive, decoded[archive]) for archive in ARCHIVES}
         self.all_tables = [(archive, *table) for archive, tables in self.tables.items() for table in tables]
-        # every string table decoded once, searching and showing never decrypt again
-        self.decoded = {(archive, index): aot3_text.parse_table(aot3_text.decrypt(self.entries[archive][index][2]))
-                        for archive, index, _, _, _ in self.all_tables}
         self.edits = {}   # (archive, index) -> {(record, slot): text}
 
     def path(self, archive):
@@ -167,12 +169,29 @@ class Game:
         return changed
 
 
+class Opener(QThread):
+    """reads and decodes a game off the GUI thread, so the window keeps painting"""
+    opened = Signal(object)   # the Game
+    failed = Signal(str)
+
+    def __init__(self, folder, parent):
+        super().__init__(parent)
+        self.folder = folder
+
+    def run(self):
+        try:
+            self.opened.emit(Game(self.folder))
+        except Exception as error:   # shown to the user, whatever the archive did wrong
+            self.failed.emit(f"{type(error).__name__}: {error}")
+
+
 class Editor(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AOT3 Subtitle Editor")
-        self.resize(1400, 850)
+        self.resize(800, 800)
         self.game = None
+        self.opener = None       # worker reading the game, while one runs
         self.shown = []          # tables in the list, in order
         self.records = {}        # (archive, index) -> (record size, records with edits) of the tables shown in the grid
 
@@ -191,11 +210,14 @@ class Editor(QMainWindow):
         self.patch_button.clicked.connect(self.apply_patch)
         self.restore_button = QPushButton("Restore")
         self.restore_button.clicked.connect(self.restore)
+        self.about_button = QPushButton("About")
+        self.about_button.clicked.connect(self.about)
         top = QHBoxLayout()
         top.addWidget(self.open_button)
         top.addWidget(self.game_label)
         top.addStretch()
-        for widget in (QLabel("Language"), self.language, self.export_button, self.import_button, self.patch_button, self.restore_button):
+        for widget in (QLabel("Language"), self.language, self.export_button, self.import_button, self.patch_button,
+                       self.restore_button, self.about_button):
             top.addWidget(widget)
 
         # tables
@@ -278,6 +300,8 @@ class Editor(QMainWindow):
         if self.game and self.game.edits and QMessageBox.question(
                 self, "Unapplied edits", f"{self.game.edit_count} edits are not applied to the game. Close anyway?") != QMessageBox.Yes:
             event.ignore()
+        elif self.opener and self.opener.isRunning():
+            self.opener.wait()
 
     # ------------------------------------------------------------------ game
 
@@ -291,11 +315,28 @@ class Editor(QMainWindow):
         self.open_game(folder)
 
     def open_game(self, folder):
-        self.game = Game(folder)
-        SETTINGS.write_text(json.dumps({"game": str(folder)}), "utf-8")
-        self.game_label.setText(str(folder))
+        """starts reading the game, game_opened takes over when it is in memory"""
+        self.open_button.setEnabled(False)
+        self.set_enabled(False)
+        self.status(f"Opening {folder} ...")
+        self.opener = Opener(folder, self)
+        self.opener.opened.connect(self.game_opened)
+        self.opener.failed.connect(self.open_failed)
+        self.opener.start()
+
+    def game_opened(self, game):
+        self.game = game
+        SETTINGS.write_text(json.dumps({"game": str(game.folder)}), "utf-8")
+        self.game_label.setText(str(game.folder))
+        self.open_button.setEnabled(True)
         self.set_enabled(True)
         self.fill_tables()
+
+    def open_failed(self, error):
+        self.open_button.setEnabled(True)
+        self.set_enabled(bool(self.game))
+        QMessageBox.critical(self, "Could not open the game", error)
+        self.status()
 
     # ------------------------------------------------------------------ tables
 
@@ -481,6 +522,12 @@ class Editor(QMainWindow):
         self.table_list.setCurrentRow(row)
         self.status(f"Patched {', '.join(written)} (originals kept in {BACKUP_FOLDER})")
 
+    def about(self):
+        QMessageBox.about(self, "About", "<h3>AOT3 Subtitle Editor</h3>"
+                                         "<p>Made by thunderlol</p>"
+                                         '<p><a href="https://reddit.com/u/_Thunderlol_">u/_Thunderlol_</a></p>'
+                                         '<p>AOT3 Discord: <a href="https://discord.com/invite/t8SwB7kkjy">https://discord.com/invite/t8SwB7kkjy</a></p>')
+
     def restore(self):
         if QMessageBox.question(self, "Restore", "Put the original archives back?\n\nClose the game first.") != QMessageBox.Yes:
             return
@@ -510,4 +557,10 @@ if __name__ == "__main__":
     app.setFont(font)
     window = Editor()
     window.show()
+    x, y = window.x(), window.y()   # Windows reuses the last position, which may be off screen
+    if x < 0:
+        x = 30
+    if y < 0:
+        y = 30
+    window.move(x, y)
     sys.exit(app.exec())
