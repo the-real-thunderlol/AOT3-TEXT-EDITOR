@@ -27,7 +27,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
@@ -54,6 +54,9 @@ class Game:
         self.entries = {archive: aot3_text.read_arc(self.path(archive)) for archive in ARCHIVES}
         self.tables = {archive: aot3_text.list_tables(self.path(archive)) for archive in ARCHIVES}
         self.all_tables = [(archive, *table) for archive, tables in self.tables.items() for table in tables]
+        # every string table decoded once, searching and showing never decrypt again
+        self.decoded = {(archive, index): aot3_text.parse_table(aot3_text.decrypt(self.entries[archive][index][2]))
+                        for archive, index, _, _, _ in self.all_tables}
         self.edits = {}   # (archive, index) -> {(record, slot): text}
 
     def path(self, archive):
@@ -64,12 +67,13 @@ class Game:
         return self.folder / BACKUP_FOLDER / archive
 
     def original(self, archive, index):
-        """(record size, records) as the game has them on disk"""
-        return aot3_text.parse_table(aot3_text.decrypt(self.entries[archive][index][2]))
+        """(record size, records) as the game has them on disk. Shared, do not change it"""
+        return self.decoded[(archive, index)]
 
     def edited(self, archive, index):
-        """(record size, records) with the edits in"""
+        """(record size, records) with the edits in, a copy"""
         size, records = self.original(archive, index)
+        records = [(fixed, list(strings)) for fixed, strings in records]
         for (record, slot), text in self.edits.get((archive, index), {}).items():
             records[record][1][slot] = text
         return size, records
@@ -207,7 +211,9 @@ class Editor(QMainWindow):
 
         # lines
         self.line_search = QLineEdit(placeholderText="Search all tables")
-        self.line_search.textChanged.connect(self.search_all)
+        self.search_timer = QTimer(self, singleShot=True, interval=250)   # search once typing pauses, not per keystroke
+        self.search_timer.timeout.connect(self.search_all)
+        self.line_search.textChanged.connect(self.search_timer.start)
         for bar in (self.table_filter, self.line_search):
             bar.setMinimumHeight(int(bar.sizeHint().height() * 1.1))
         self.lines = QTableWidget(0, 4)
@@ -328,6 +334,7 @@ class Editor(QMainWindow):
     def open_table(self, row):
         if row < 0:
             return
+        self.search_timer.stop()
         self.line_search.blockSignals(True)
         self.line_search.clear()
         self.line_search.blockSignals(False)
@@ -358,6 +365,8 @@ class Editor(QMainWindow):
                 for archive, index, _, name, _ in tables
                 for n, (fixed, strings) in enumerate(self.records[(archive, index)][1])
                 for slot, text in enumerate(strings) if text and wanted in text.lower()]
+        if wanted:   # exact line first, then lines starting with the text, then the rest; shorter lines first within a group
+            rows.sort(key=lambda row: (0 if row[6].lower() == wanted else 1 if row[6].lower().startswith(wanted) else 2, len(row[6])))
         self.lines.setRowCount(len(rows))
         for row, (archive, index, name, n, slot, fixed, text) in enumerate(rows):
             edited = (n, slot) in self.game.edits.get((archive, index), {})
